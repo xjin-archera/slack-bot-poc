@@ -1,4 +1,5 @@
 import { anthropic } from "@ai-sdk/anthropic";
+import type { SlackAdapter } from "@chat-adapter/slack";
 import { createSlackAdapter } from "@chat-adapter/slack";
 import { createRedisState } from "@chat-adapter/state-redis";
 import { ToolLoopAgent } from "ai";
@@ -23,8 +24,19 @@ type AnyMessage = Message<unknown>;
 const ACK_EMOJI = "eyes";
 const DONE_EMOJI = "white_check_mark";
 const ERROR_EMOJI = "warning";
+const STATUS_LOADING_MESSAGES = [
+  "looking through relevant context...",
+  "checking your commitments and recommendations...",
+  "running analysis...",
+  "preparing your answer...",
+];
 
 bot.onNewMention(async (thread, message) => {
+  await thread.subscribe();
+  await route(thread, message);
+});
+
+bot.onSubscribedMessage(async (thread, message) => {
   await route(thread, message);
 });
 
@@ -85,8 +97,29 @@ async function runAgent(
   prompt: string,
 ) {
   let mcp: Awaited<ReturnType<typeof connectMcp>> | null = null;
+  const slack = getSlackAdapter();
+  const assistantThread = decodeSlackThread(thread.id);
   try {
+    if (slack && assistantThread) {
+      await safeStatusUpdate(
+        slack,
+        assistantThread.channel,
+        assistantThread.threadTs,
+        "working on it...",
+        STATUS_LOADING_MESSAGES,
+      );
+    }
+
     mcp = await connectMcp(accessToken);
+    if (slack && assistantThread) {
+      await safeStatusUpdate(
+        slack,
+        assistantThread.channel,
+        assistantThread.threadTs,
+        "running analysis...",
+      );
+    }
+
     const agent = new ToolLoopAgent({
       model: anthropic("claude-sonnet-4-6"),
       instructions:
@@ -107,6 +140,38 @@ async function runAgent(
     throw err;
   } finally {
     await mcp?.close();
+  }
+}
+
+function getSlackAdapter(): SlackAdapter | null {
+  try {
+    return bot.getAdapter("slack") as SlackAdapter;
+  } catch {
+    return null;
+  }
+}
+
+function decodeSlackThread(threadId: string): { channel: string; threadTs: string } | null {
+  const slack = getSlackAdapter();
+  if (!slack) return null;
+  try {
+    return slack.decodeThreadId(threadId);
+  } catch {
+    return null;
+  }
+}
+
+async function safeStatusUpdate(
+  slack: SlackAdapter,
+  channelId: string,
+  threadTs: string,
+  status: string,
+  loadingMessages?: string[],
+): Promise<void> {
+  try {
+    await slack.setAssistantStatus(channelId, threadTs, status, loadingMessages);
+  } catch (err) {
+    console.warn("[archera] assistant status update failed", err);
   }
 }
 
@@ -131,6 +196,44 @@ bot.onAction("archera.signout", async (event) => {
   if (!event.thread || !event.user.userId) return;
   await deleteTokens(event.user.userId);
   await event.thread.post("Signed out. Mention me again to start a new sign-in.");
+});
+
+bot.onAssistantThreadStarted(async (event) => {
+  const slack = getSlackAdapter();
+  if (!slack) return;
+
+  await bot
+    .thread(`slack:${event.channelId}:${event.threadTs}`)
+    .post("Your question was sent! The answer will be posted here.")
+    .catch((err) => {
+      console.warn("[archera] assistant thread acknowledgment failed", err);
+    });
+
+  await safeStatusUpdate(slack, event.channelId, event.threadTs, "looking through relevant context...");
+  await slack
+    .setSuggestedPrompts(event.channelId, event.threadTs, [
+      {
+        title: "Commitment summary",
+        message: "Summarize my current commitments and key risks.",
+      },
+      {
+        title: "Top savings",
+        message: "Show my top savings opportunities right now.",
+      },
+      {
+        title: "What changed",
+        message: "What changed in my cloud spend in the last 7 days?",
+      },
+    ])
+    .catch((err) => {
+      console.warn("[archera] set suggested prompts failed", err);
+    });
+});
+
+bot.onAssistantContextChanged(async (event) => {
+  const slack = getSlackAdapter();
+  if (!slack) return;
+  await safeStatusUpdate(slack, event.channelId, event.threadTs, "updating context...");
 });
 
 export { signedInConfirmationCard };
