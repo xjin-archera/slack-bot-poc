@@ -21,8 +21,9 @@ export const bot = new Chat({
 type AnyThread = Thread<unknown, unknown>;
 type AnyMessage = Message<unknown>;
 
-const ACK_EMOJI = "eyes";
-const DONE_EMOJI = "white_check_mark";
+const ACK_EMOJI = "bubbles";
+const ACK_EMOJI_FALLBACK = "speech_balloon";
+const DONE_EMOJI = "ballot_box_with_check";
 const ERROR_EMOJI = "warning";
 const STATUS_LOADING_MESSAGES = [
   "looking through relevant context...",
@@ -52,8 +53,8 @@ async function route(thread: AnyThread, message: AnyMessage) {
     return;
   }
 
-  const userMsg = thread.createSentMessageFromMessage(message);
-  await safe(userMsg.addReaction(ACK_EMOJI));
+  const reactionTarget = getReactionTarget(thread, message);
+  const ackEmojiUsed = await addReceiptReaction(reactionTarget);
 
   try {
     const accessToken = await getValidAccessToken(slackUserId, redirectUri());
@@ -62,18 +63,22 @@ async function route(thread: AnyThread, message: AnyMessage) {
       return;
     }
     await runAgent(thread, slackUserId, accessToken, message.text);
-    await safe(userMsg.addReaction(DONE_EMOJI));
+    if (ackEmojiUsed) {
+      await safe(removeReaction(reactionTarget, ackEmojiUsed));
+    }
+    await safe(addReaction(reactionTarget, DONE_EMOJI));
   } catch (err) {
     console.error("[archera] route failed", err);
-    await safe(userMsg.addReaction(ERROR_EMOJI));
+    if (ackEmojiUsed) {
+      await safe(removeReaction(reactionTarget, ackEmojiUsed));
+    }
+    await safe(addReaction(reactionTarget, ERROR_EMOJI));
     await thread.post(
       genericErrorCard({
         title: "Couldn't complete the request",
         detail: `\`${escapeMrkdwn(String((err as Error)?.message ?? err))}\``,
       }),
     );
-  } finally {
-    await safe(userMsg.removeReaction(ACK_EMOJI));
   }
 }
 
@@ -82,6 +87,64 @@ async function safe(p: Promise<unknown>): Promise<void> {
     await p;
   } catch (err) {
     console.warn("[archera] reaction op failed", err);
+  }
+}
+
+type ReactionTarget =
+  | {
+      kind: "slack-root";
+      channel: string;
+      threadTs: string;
+    }
+  | {
+      kind: "message";
+      sent: ReturnType<AnyThread["createSentMessageFromMessage"]>;
+    };
+
+function getReactionTarget(thread: AnyThread, message: AnyMessage): ReactionTarget {
+  const decoded = decodeSlackThread(thread.id);
+  if (decoded) {
+    // For any message in a thread, always target the top/root message.
+    return { kind: "slack-root", channel: decoded.channel, threadTs: decoded.threadTs };
+  }
+  return { kind: "message", sent: thread.createSentMessageFromMessage(message) };
+}
+
+async function addReaction(target: ReactionTarget, emoji: string): Promise<void> {
+  if (target.kind === "slack-root") {
+    const slack = getSlackAdapter();
+    if (!slack) return;
+    await slack.webClient.reactions.add({
+      channel: target.channel,
+      timestamp: target.threadTs,
+      name: emoji,
+    });
+    return;
+  }
+  await target.sent.addReaction(emoji);
+}
+
+async function removeReaction(target: ReactionTarget, emoji: string): Promise<void> {
+  if (target.kind === "slack-root") {
+    const slack = getSlackAdapter();
+    if (!slack) return;
+    await slack.webClient.reactions.remove({
+      channel: target.channel,
+      timestamp: target.threadTs,
+      name: emoji,
+    });
+    return;
+  }
+  await target.sent.removeReaction(emoji);
+}
+
+async function addReceiptReaction(target: ReactionTarget) {
+  try {
+    await addReaction(target, ACK_EMOJI_FALLBACK);
+    return ACK_EMOJI_FALLBACK;
+  } catch (err) {
+    console.warn("[archera] add receipt reaction failed", err);
+    return null;
   }
 }
 
