@@ -25,17 +25,6 @@ const DONE_EMOJI = "white_check_mark";
 const ERROR_EMOJI = "warning";
 
 bot.onNewMention(async (thread, message) => {
-  await thread.subscribe();
-  await route(thread, message);
-});
-
-bot.onSubscribedMessage(async (thread, message) => {
-  if (message.text?.trim()) {
-    await route(thread, message);
-  }
-});
-
-bot.onDirectMessage(async (thread, message) => {
   await route(thread, message);
 });
 
