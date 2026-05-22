@@ -10,7 +10,7 @@ import { deleteTokens, getValidAccessToken } from "./archera/tokens";
 import { genericErrorCard, signInCard, signedInConfirmationCard } from "./cards";
 
 export const bot = new Chat({
-  userName: "archera-agent",
+  userName: "archera_ai",
   adapters: {
     slack: createSlackAdapter(),
   },
