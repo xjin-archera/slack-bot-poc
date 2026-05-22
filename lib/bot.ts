@@ -9,6 +9,12 @@ import { publicBaseUrl, redirectUri } from "./archera/config";
 import { connectMcp } from "./archera/mcp";
 import { deleteTokens, getValidAccessToken } from "./archera/tokens";
 import { genericErrorCard, signInCard, signedInConfirmationCard } from "./cards";
+import { buildChartTools } from "./chart-tool";
+import {
+  fetchThreadHistory,
+  stripMentionTokens,
+  type ConversationMessage,
+} from "./thread-history";
 
 export const bot = new Chat({
   userName: "archera_ai",
@@ -21,7 +27,6 @@ export const bot = new Chat({
 type AnyThread = Thread<unknown, unknown>;
 type AnyMessage = Message<unknown>;
 
-const ACK_EMOJI = "bubbles";
 const ACK_EMOJI_FALLBACK = "speech_balloon";
 const DONE_EMOJI = "ballot_box_with_check";
 const ERROR_EMOJI = "warning";
@@ -32,14 +37,70 @@ const STATUS_LOADING_MESSAGES = [
   "preparing your answer...",
 ];
 
+const AGENT_INSTRUCTIONS = `You are an assistant for Archera, a cloud cost optimization platform.
+
+TOOLS:
+- Use the connected Archera MCP tools to fetch data about commitments, savings, plans, costs, resources, and invoices.
+- Use render_table to display tabular data as a clean image. Prefer this over text tables.
+- Use render_bar_chart for cost breakdowns by service, account, or region.
+- Use render_line_chart for trends over time (savings, coverage, cost).
+- Use render_donut_chart for portfolio composition (by term, by type, by pricing type).
+- Use render_gauge for single metrics like coverage or utilization.
+- render_chart is an escape hatch for arbitrary SVG; prefer the specific tools above.
+
+FORMATTING:
+- Use Slack mrkdwn for text responses (single asterisks for bold, backticks for code, no markdown headings).
+- Bold key numbers: *$1,234/mo*.
+- Keep text concise — let the charts do the heavy lifting.
+- When showing plan comparisons, always include the upfront cost if non-zero.
+- When showing commitments, color-code utilization and expiration dates.
+- For savings, use green. For costs/risks, use red/yellow.
+
+BEHAVIOR:
+- For "how am I doing" / status questions → call overview, render key metrics + a gauge for coverage.
+- For "what should I buy" → call commitment_plans_default, render a comparison table.
+- For "what's expiring" → call commitments with end_date filter, render an expiring table.
+- For "break down my costs" → call cost_explorer with group_by, render bar + donut charts.
+- For "what if 1-year / 3-year" → call commitment_plan_comparison or commitment_comparison, render a before/after table.
+- For trend questions → call daily_savings / daily_coverage / commitments_metrics, render a line chart.
+- For portfolio overview → call commitments_summary, render a donut by term + summary text.
+
+CONSTRAINTS:
+- All financial values from MCP are 730-hour monthly rates unless the field name says otherwise (_period_total, _daily_total, _invoice_month).
+- Upfront costs are one-time; do not add them to monthly figures.
+- Use commitment_savings.net as the headline savings number — not gross.`;
+
 bot.onNewMention(async (thread, message) => {
+  // onNewMention already guarantees the bot was mentioned. Subscribe so we
+  // see future messages (for history), then respond.
   await thread.subscribe();
   await route(thread, message);
 });
 
 bot.onSubscribedMessage(async (thread, message) => {
+  // ONLY respond if this specific message @mentions the bot.
+  // The chat library sets `message.isMention` to true when the bot itself
+  // was mentioned (resolved against the bot's user id). Other messages are
+  // ignored but still appear in the thread history fetched later.
+  if (!message.isMention) return;
   await route(thread, message);
 });
+
+let _cachedBotUserId: string | null = null;
+
+async function resolveBotUserId(): Promise<string | null> {
+  if (_cachedBotUserId) return _cachedBotUserId;
+  const slack = getSlackAdapter();
+  if (!slack) return null;
+  try {
+    const auth = await slack.webClient.auth.test();
+    _cachedBotUserId = (auth.user_id as string) ?? null;
+    return _cachedBotUserId;
+  } catch (err) {
+    console.warn("[archera] auth.test failed while resolving bot user id", err);
+    return null;
+  }
+}
 
 async function route(thread: AnyThread, message: AnyMessage) {
   const slackUserId = message.author.userId;
@@ -64,15 +125,15 @@ async function route(thread: AnyThread, message: AnyMessage) {
     }
     await runAgent(thread, slackUserId, accessToken, message.text);
     if (ackEmojiUsed) {
-      await safe(removeReaction(reactionTarget, ackEmojiUsed));
+      await safeReaction(removeReaction(reactionTarget, ackEmojiUsed));
     }
-    await safe(addReaction(reactionTarget, DONE_EMOJI));
+    await safeReaction(addReaction(reactionTarget, DONE_EMOJI));
   } catch (err) {
     console.error("[archera] route failed", err);
     if (ackEmojiUsed) {
-      await safe(removeReaction(reactionTarget, ackEmojiUsed));
+      await safeReaction(removeReaction(reactionTarget, ackEmojiUsed));
     }
-    await safe(addReaction(reactionTarget, ERROR_EMOJI));
+    await safeReaction(addReaction(reactionTarget, ERROR_EMOJI));
     await thread.post(
       genericErrorCard({
         title: "Couldn't complete the request",
@@ -82,29 +143,27 @@ async function route(thread: AnyThread, message: AnyMessage) {
   }
 }
 
-async function safe(p: Promise<unknown>): Promise<void> {
+/**
+ * Run a reaction op and swallow benign Slack errors (already_reacted, no_reaction).
+ * Anything else still gets logged.
+ */
+async function safeReaction(p: Promise<unknown>): Promise<void> {
   try {
     await p;
   } catch (err) {
+    const code = (err as { data?: { error?: string } })?.data?.error;
+    if (code === "already_reacted" || code === "no_reaction") return;
     console.warn("[archera] reaction op failed", err);
   }
 }
 
 type ReactionTarget =
-  | {
-      kind: "slack-root";
-      channel: string;
-      threadTs: string;
-    }
-  | {
-      kind: "message";
-      sent: ReturnType<AnyThread["createSentMessageFromMessage"]>;
-    };
+  | { kind: "slack-root"; channel: string; threadTs: string }
+  | { kind: "message"; sent: ReturnType<AnyThread["createSentMessageFromMessage"]> };
 
 function getReactionTarget(thread: AnyThread, message: AnyMessage): ReactionTarget {
   const decoded = decodeSlackThread(thread.id);
   if (decoded) {
-    // For any message in a thread, always target the top/root message.
     return { kind: "slack-root", channel: decoded.channel, threadTs: decoded.threadTs };
   }
   return { kind: "message", sent: thread.createSentMessageFromMessage(message) };
@@ -138,11 +197,13 @@ async function removeReaction(target: ReactionTarget, emoji: string): Promise<vo
   await target.sent.removeReaction(emoji);
 }
 
-async function addReceiptReaction(target: ReactionTarget) {
+async function addReceiptReaction(target: ReactionTarget): Promise<string | null> {
   try {
     await addReaction(target, ACK_EMOJI_FALLBACK);
     return ACK_EMOJI_FALLBACK;
   } catch (err) {
+    const code = (err as { data?: { error?: string } })?.data?.error;
+    if (code === "already_reacted") return ACK_EMOJI_FALLBACK;
     console.warn("[archera] add receipt reaction failed", err);
     return null;
   }
@@ -183,16 +244,34 @@ async function runAgent(
       );
     }
 
+    let messages: ConversationMessage[] = [];
+    if (slack && assistantThread) {
+      const botUserId = await resolveBotUserId();
+      if (botUserId) {
+        try {
+          messages = await fetchThreadHistory(
+            slack,
+            assistantThread.channel,
+            assistantThread.threadTs,
+            botUserId,
+          );
+        } catch (err) {
+          console.warn("[archera] fetchThreadHistory failed; falling back to single prompt", err);
+        }
+      }
+    }
+    if (messages.length === 0) {
+      messages = [{ role: "user", content: stripMentionTokens(prompt) }];
+    }
+
+    const chartTools = buildChartTools(thread);
     const agent = new ToolLoopAgent({
       model: anthropic("claude-sonnet-4-6"),
-      instructions:
-        "You are an assistant for Archera, a cloud cost optimization platform. " +
-        "Answer using the connected Archera MCP tools when the user asks about commitments, " +
-        "savings, recommendations, or cost data. Be concise and use Slack mrkdwn.",
-      tools: mcp.tools,
+      instructions: AGENT_INSTRUCTIONS,
+      tools: { ...mcp.tools, ...chartTools },
     });
 
-    const result = await agent.stream({ prompt });
+    const result = await agent.stream({ messages });
     await thread.post(result.fullStream);
   } catch (err) {
     if (isUnauthorized(err)) {
@@ -275,18 +354,12 @@ bot.onAssistantThreadStarted(async (event) => {
   await safeStatusUpdate(slack, event.channelId, event.threadTs, "looking through relevant context...");
   await slack
     .setSuggestedPrompts(event.channelId, event.threadTs, [
-      {
-        title: "Commitment summary",
-        message: "Summarize my current commitments and key risks.",
-      },
-      {
-        title: "Top savings",
-        message: "Show my top savings opportunities right now.",
-      },
-      {
-        title: "What changed",
-        message: "What changed in my cloud spend in the last 7 days?",
-      },
+      { title: "Daily digest", message: "Give me today's digest." },
+      { title: "Plan comparison", message: "What commitment plans are available for AWS?" },
+      { title: "Expiring soon", message: "What commitments are expiring in the next 30 days?" },
+      { title: "Cost breakdown", message: "Break down my AWS spend for the last 30 days." },
+      { title: "Coverage trend", message: "Show my coverage trend for the last 60 days." },
+      { title: "What if 1-year", message: "What would my savings look like if everything were 1-year GRI?" },
     ])
     .catch((err) => {
       console.warn("[archera] set suggested prompts failed", err);
